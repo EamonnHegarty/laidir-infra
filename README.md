@@ -21,12 +21,15 @@ flowchart LR
   end
 
   subgraph aws[AWS account: fitness · eu-west-1]
-    cognito[Cognito user pool<br/>managed login · PKCE]
-    apigw[API Gateway HTTP API<br/>throttled $default stage]
-    api[Lambda: api<br/>REST /v1/*]
+    cognito[Cognito user pool<br/>managed login · PKCE<br/>clients: mobile · claude · devtools]
+    signup[Lambda: signup<br/>pre sign-up check]
+    apigw[API Gateway HTTP API<br/>per-route throttles]
+    api[Lambda: api<br/>REST /v1/* · /health]
     mcp[Lambda: mcp<br/>/mcp + /.well-known]
     ddb[(DynamoDB<br/>single table · on-demand)]
-    cw[CloudWatch alarms] --> sns[SNS email]
+    cw[CloudWatch alarms] --> sns[SNS]
+    sns --> email[email to owner]
+    sns --> breaker[Lambda: circuit-breaker<br/>throttles → 0]
   end
 
   subgraph gh[GitHub]
@@ -34,15 +37,18 @@ flowchart LR
     apici[laidir-api CI] -- OIDC --> deploy_role[UpdateFunctionCode role]
   end
 
-  app -- sign in --> cognito
+  app -- sign in / sign up --> cognito
   claude -- OAuth --> cognito
+  cognito -- trigger --> signup
   app -- JWT --> apigw
   claude -- Bearer token --> apigw
   apigw -- JWT authorizer --> api
   apigw -- token checked in Lambda --> mcp
   api --> ddb
   mcp --> ddb
-  deploy_role -.code only.-> api & mcp
+  breaker -.-> apigw
+  plan_role -.plan / apply.-> aws
+  deploy_role -.code only.-> api & mcp & signup
 ```
 
 **Why `/mcp` skips the gateway's JWT authorizer:** Claude starts sign-in only when it receives a
@@ -71,10 +77,15 @@ other than the workload account, even with the wrong `AWS_PROFILE`.
 
 ## CI/CD
 
-```
-feature branch ─► PR ─► checks: fmt · validate · tflint · checkov
-                    └─► plan (read-only role) ─► PR comment: summary table + full plan
-merge to main ───────► re-plan + apply (apply role, GitHub Environment "prod")
+```mermaid
+flowchart LR
+  branch[feature branch] --> pr[PR]
+  pr --> checks[checks:<br/>fmt · validate · tflint · checkov]
+  pr --> plan[plan envs/prod<br/>read-only role via OIDC]
+  plan --> comment[PR comment:<br/>summary + full plan]
+  checks & plan --> merge[merge to main]
+  merge --> apply[re-plan + apply<br/>apply role · Environment prod]
+  human[human with SSO] -. by hand .-> global[global/ and bootstrap/]
 ```
 
 - `main` is protected: PRs only, checks must pass, branch must be up to date.
@@ -91,7 +102,7 @@ merge to main ───────► re-plan + apply (apply role, GitHub Envir
 |---|---|---|
 | `laidir-gha-infra-plan` | `repo:EamonnHegarty@91144434/laidir-infra@1457972060:pull_request` | Read-only, plus write state lock files |
 | `laidir-gha-infra-apply` | `repo:EamonnHegarty@91144434/laidir-infra@1457972060:environment:prod` | Read-only, plus writes scoped to `laidir-prod-*` |
-| `laidir-gha-api-deploy-prod` | `repo:…/laidir-api@<id>:environment:prod` | `lambda:UpdateFunctionCode` on the two functions, nothing else |
+| `laidir-gha-api-deploy-prod` | `repo:…/laidir-api@<id>:environment:prod` | `lambda:UpdateFunctionCode` on the api, mcp and signup functions, nothing else |
 
 GitHub issues **immutable subject claims** for these repos: owner and repo numeric IDs are part of `sub`. If a repo is
 deleted and someone recreates one with the same name, it gets a new ID and can't assume these roles.
@@ -131,11 +142,13 @@ and short log retention.
 
 Throttles cap the **rate** of abuse; the circuit breaker caps the **duration**, which matters because Budgets lag by hours.
 
-```
-API Count > 3,000 in 5 min (normal use ≈ 100)
-  → alarm laidir-prod-api-request-flood
-      → SNS → laidir-prod-circuit-breaker Lambda → every route's throttle set to 0 (API answers 429)
-      → SNS → email to the owner
+```mermaid
+flowchart LR
+  traffic[API Count > 3,000 in 5 min<br/>normal use ≈ 100] --> alarm[alarm<br/>laidir-prod-api-request-flood]
+  alarm --> sns[SNS]
+  sns --> breaker[laidir-prod-circuit-breaker] --> zero[every route's throttle = 0<br/>API answers 429]
+  sns --> email[email to the owner]
+  zero -. "alarm back to OK,<br/>then re-run deploy.yml" .-> restored[Terraform restores throttles]
 ```
 
 | Route | Normal limit (rps / burst) |
@@ -203,10 +216,28 @@ terraform output
 
 After that, every change goes through a PR.
 
-## Inviting users
+## Sign-up and inviting users
 
-Sign-up is **invite-only** for now (`allow_self_signup = false` in `envs/prod`), which blocks bot sign-ups before launch.
-To invite someone (Cognito emails them a temporary password, which they change on first sign-in):
+Self sign-up is **open from the app only, capped at 30 accounts** (`allow_self_signup = true`, `local.max_users` in
+`envs/prod`). Cognito runs the `laidir-prod-signup` pre sign-up trigger (code in laidir-api `src/signup/`) on every
+self sign-up:
+
+```mermaid
+flowchart TD
+  start[Someone signs up on Cognito's page] --> trig[pre sign-up trigger]
+  trig --> client{Client name is<br/>laidir-prod-mobile?}
+  client -- no --> refuse1[Refused: message on Cognito's page]
+  client -- yes --> count{ListUsers count<br/>fewer than MAX_USERS?}
+  count -- no --> refuse2[Refused: full]
+  count -- yes --> ok[Allowed → email code → account]
+  invite[admin-create-user] --> ok2[Always allowed]
+```
+
+The trigger looks the client up by name (DescribeUserPoolClient) because passing the ID would make a Terraform
+cycle. The app's client ID is public, so the sign-up page can be opened in a browser with it; the cap and the email
+code still apply. Raise or drop `max_users` before a public launch.
+
+To invite someone directly (Cognito emails them a temporary password, which they change on first sign-in):
 
 ```bash
 aws cognito-idp admin-create-user \
@@ -216,13 +247,11 @@ aws cognito-idp admin-create-user \
   --desired-delivery-mediums EMAIL
 ```
 
-To open sign-up to everyone, set `allow_self_signup = true` and merge.
-
 ## Testing the API with real tokens
 
 A third Cognito client, `laidir-prod-devtools` (output `devtools_client_id`), is a public PKCE client whose only
 redirect is `http://localhost:8976/callback`. The `/v1` JWT authorizer accepts its access tokens as well as the app's,
-so a developer can sign in from a laptop (laidir-api `pnpm token`) and call `/v1` with Bruno. Its refresh tokens last
+so a developer can sign in from a laptop (laidir-api `pnpm auth:token`) and call `/v1` with Bruno. Its refresh tokens last
 12 hours. Tenant isolation is unchanged: the API only ever acts on the token's `sub`. Set `devtools_client = false` to remove it.
 
 ## Claude connector
@@ -230,7 +259,9 @@ so a developer can sign in from a laptop (laidir-api `pnpm token`) and call `/v1
 The MCP server sits behind Cognito. Cognito doesn't support Dynamic Client Registration, so Claude uses a
 **pre-registered public app client** (PKCE, callback `https://claude.ai/api/mcp/auth_callback`):
 
-- **Custom connector (now):** users paste the MCP URL and the client ID into Claude → Settings → Connectors.
+- **Custom connector (live):** users paste the MCP URL and the client ID into Claude → Settings → Connectors, then
+  press Reconnect on Claude's banner to sign in. A Cognito resource server whose identifier is the MCP URL makes
+  access tokens carry `aud` = the MCP URL; without it the code exchange fails with `invalid_grant`.
 - **Directory listing (later):** switch the client to confidential (`claude_client_confidential = true`) and give
   Anthropic the ID and secret. Users then connect with one click.
 - Claude Code needs a loopback redirect on a random port, which Cognito can't match. That needs a small DCR/CIMD
@@ -244,8 +275,11 @@ Things to do before marketing Láidir beyond friends:
 - [ ] Cognito email through SES (`ses_email_identity_arn`); the default sender is limited to about 50 emails a day
 - [ ] Re-evaluate the Cognito tier (`user_pool_tier`): Lite is about a third of the per-MAU price of Essentials
 - [ ] Per-user rate limiting in the API; consider AWS WAF (~$5+/month)
-- [ ] Request a Lambda concurrency quota increase (new accounts can start at 10)
+- [ ] Lambda concurrency quota increase (new accounts can start at 10): requested, pending
 - [ ] Custom domain (Route 53 + ACM), so the MCP URL survives infrastructure changes
-- [ ] GDPR: privacy policy, data export and delete endpoints, retention policy for soft-deleted records
-- [ ] Claude directory submission: tool annotations, docs URL, privacy policy URL, Anthropic-held client credentials
+- [x] GDPR basics: account deletion (app, API, web page) and data export are done; privacy policy written
+  (laidir-site, not published yet)
+- [ ] Retention policy for soft-deleted records
+- [ ] Claude directory submission: tool annotations (done), docs URL, privacy policy URL, Anthropic-held client credentials
+- [ ] Raise or drop the 30-account sign-up cap
 - [ ] Budget kill switch: a Budgets action that applies a deny-all SCP to the Workloads OU
