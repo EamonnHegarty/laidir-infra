@@ -22,6 +22,7 @@ first; keys follow from them. Change keys or indexes only after updating this do
 | Routine | `USER#<sub>` | `ROUTINE#<uuid>` | – | `USER#<sub>` / `<synced_at>#ROUTINE#<uuid>` |
 | RoutineFolder | `USER#<sub>` | `ROUTINE_FOLDER#<uuid>` | – | `USER#<sub>` / `<synced_at>#ROUTINE_FOLDER#<uuid>` |
 | Workout | `USER#<sub>` | `WORKOUT#<uuid>` | `USER#<sub>#WORKOUT` / `<started_at>#<uuid>` | `USER#<sub>` / `<synced_at>#WORKOUT#<uuid>` |
+| Deleted-account marker (server-only) | `DELETED#<sub>` | `ACCOUNT` | – | – |
 
 `<sub>` is the Cognito user ID, **always taken from the verified JWT, never from the request**.
 `<uuid>` is generated on the client. Timestamps are ISO-8601 UTC with milliseconds, so they sort as strings.
@@ -38,7 +39,8 @@ first; keys follow from them. Change keys or indexes only after updating this do
 | 6 | Workout history, newest first, paginated | `Query GSI1 PK=USER#<sub>#WORKOUT, ScanIndexForward=false` |
 | 7 | Workouts in a date range | `Query GSI1 … SK BETWEEN <from> AND <to>` |
 | 8 | **Sync:** everything changed since a cursor, including deletes | `Query GSI2 PK=USER#<sub>, SK > <cursor>` |
-| 9 | Delete account (GDPR) | `Query PK=USER#<sub>` + `BatchWriteItem` deletes |
+| 9 | Delete account (GDPR) | `PutItem PK=DELETED#<sub>, SK=ACCOUNT` (TTL 1 day), then `Query PK=USER#<sub>` + `BatchWriteItem` deletes |
+| 10 | Refuse a deleted account's unexpired tokens (every `/v1` and `/mcp` request) | `GetItem PK=DELETED#<sub>, SK=ACCOUNT` (strongly consistent) |
 
 **`begins_with ROUTINE#` deliberately excludes folders.** Folder keys are `ROUTINE_FOLDER#…`, and `_` isn't `#`,
 so listing routines (pattern 3) never returns folders. Keep the `#` in every prefix query: `begins_with ROUTINE`
@@ -71,7 +73,7 @@ To avoid racing in-flight writes, pull only returns items with `synced_at` a cou
 | `created_at`, `updated_at` | ISO-8601 UTC, set by the client. `updated_at` drives conflict resolution |
 | `synced_at` | ISO-8601 UTC, set by the **server** on every accepted write. Drives the sync feed (GSI2SK). Not exposed in the API schemas |
 | `deleted_at` | Soft delete. `null` while live. Tombstones are synced so other devices delete too |
-| `expires_at` | Optional epoch seconds, DynamoDB TTL. Reserved for purging old tombstones (not set yet) |
+| `expires_at` | Optional epoch seconds, DynamoDB TTL. Set on the deleted-account marker (1 day); entities don't use it yet (reserved for purging old tombstones) |
 
 ## Conflict handling
 
