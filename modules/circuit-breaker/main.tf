@@ -1,6 +1,7 @@
 # Cost circuit breaker for the HTTP API.
 #
-#   API request Count > threshold in 5 min  ->  CloudWatch alarm
+#   API request Count > threshold in 5 min      ->  CloudWatch alarm (request flood)
+#   table write units > threshold in 5 min      ->  CloudWatch alarm (write flood)
 #     -> SNS (breaker topic)  ->  breaker Lambda sets every route's throttle to 0
 #     -> SNS (alerts topic)   ->  email to the owner
 #
@@ -30,6 +31,25 @@ resource "aws_cloudwatch_metric_alarm" "request_flood" {
   evaluation_periods  = 1
   comparison_operator = "GreaterThanThreshold"
   threshold           = var.request_threshold
+  treat_missing_data  = "notBreaching"
+
+  alarm_actions = [aws_sns_topic.trip.arn, var.alerts_topic_arn]
+  ok_actions    = [var.alerts_topic_arn]
+}
+
+# Requests alone can't see how much each one writes: 10 rps of maximum-size pushes stays under the
+# request threshold but writes far more than the app ever does. This watches the table itself.
+resource "aws_cloudwatch_metric_alarm" "write_flood" {
+  alarm_name          = "${var.name}-table-write-flood"
+  alarm_description   = "More than ${var.write_threshold} write units on ${var.table_name} in 5 minutes. The circuit breaker sets all throttles to 0. Reset: see laidir-infra README (Circuit breaker)."
+  namespace           = "AWS/DynamoDB"
+  metric_name         = "ConsumedWriteCapacityUnits"
+  dimensions          = { TableName = var.table_name }
+  statistic           = "Sum"
+  period              = 300
+  evaluation_periods  = 1
+  comparison_operator = "GreaterThanThreshold"
+  threshold           = var.write_threshold
   treat_missing_data  = "notBreaching"
 
   alarm_actions = [aws_sns_topic.trip.arn, var.alerts_topic_arn]
@@ -121,7 +141,7 @@ resource "aws_lambda_function" "breaker" {
   #checkov:skip=CKV_AWS_173:Environment variables hold only the API ID and stage name.
   #checkov:skip=CKV_AWS_272:Code signing does not fit an inline Terraform-managed function.
   function_name = "${var.name}-circuit-breaker"
-  description   = "Sets every route's throttle on ${var.name} to 0 when the request-flood alarm fires."
+  description   = "Sets every route's throttle on ${var.name} to 0 when a flood alarm fires."
   role          = aws_iam_role.breaker.arn
 
   runtime       = "nodejs24.x"

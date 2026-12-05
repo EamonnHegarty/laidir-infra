@@ -197,14 +197,16 @@ module "observability" {
   table_name     = module.table.name
 }
 
-# Cost circuit breaker: if requests flood in, throttle everything to 0 within ~5-10 min.
+# Cost circuit breaker: if requests or table writes flood in, throttle everything to 0 within ~5-10 min.
 module "circuit_breaker" {
   source = "../../modules/circuit-breaker"
 
   name                     = local.name
   api_id                   = module.http_api.api_id
   stage_name               = module.http_api.stage_name
-  request_threshold        = 3000
+  request_threshold        = 2000
+  table_name               = module.table.name
+  write_threshold          = 5000
   alerts_topic_arn         = module.observability.alerts_topic_arn
   permissions_boundary_arn = data.aws_iam_policy.workload_boundary.arn
 }
