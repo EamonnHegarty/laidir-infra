@@ -14,3 +14,15 @@ variable "point_in_time_recovery" {
   type        = bool
   default     = true
 }
+
+variable "max_write_request_units" {
+  description = "Most write request units per second the table (and, separately, each GSI) may use. DynamoDB throttles above it. Caps the cost of a write flood."
+  type        = number
+  default     = 200
+}
+
+variable "max_read_request_units" {
+  description = "Most read request units per second the table (and, separately, each GSI) may use. DynamoDB throttles above it."
+  type        = number
+  default     = 400
+}

@@ -140,12 +140,15 @@ and short log retention.
 
 ### Circuit breaker
 
-Throttles cap the **rate** of abuse; the circuit breaker caps the **duration**, which matters because Budgets lag by hours.
+Three layers. Throttles cap the **rate** of requests; DynamoDB throughput ceilings cap the **cost per second** whatever
+each request does; the circuit breaker caps the **duration**, which matters because Budgets lag by hours.
 
 ```mermaid
 flowchart LR
-  traffic[API Count > 3,000 in 5 min<br/>normal use ≈ 100] --> alarm[alarm<br/>laidir-prod-api-request-flood]
+  traffic[API Count > 2,000 in 5 min<br/>measured peak 18] --> alarm[alarm<br/>laidir-prod-api-request-flood]
+  writes[table write units > 5,000 in 5 min<br/>measured peak 14] --> alarm2[alarm<br/>laidir-prod-table-write-flood]
   alarm --> sns[SNS]
+  alarm2 --> sns
   sns --> breaker[laidir-prod-circuit-breaker] --> zero[every route's throttle = 0<br/>API answers 429]
   sns --> email[email to the owner]
   zero -. "alarm back to OK,<br/>then re-run deploy.yml" .-> restored[Terraform restores throttles]
@@ -157,8 +160,17 @@ flowchart LR
 | `ANY /mcp` | 3 / 10 |
 | `ANY /v1/{proxy+}` (JWT at the gateway) | 10 / 20 |
 
-At those limits, a full night of maxed-out abuse costs cents, and a whole unnoticed month costs about €30. The breaker
-stops it within ~10 minutes regardless.
+The request threshold sits below 300 × the `/v1` rate (3,000), so one client at the full `/v1` rate trips it. Request
+counts alone don't see how big each write is (a push can carry 25 items of up to 350 KB), hence the write alarm.
+
+| DynamoDB ceiling (`modules/data-table`) | Per second |
+|---|---|
+| Write request units, table and each GSI separately | 200 |
+| Read request units, table and each GSI separately | 400 |
+
+Above a ceiling DynamoDB throttles (the API answers 500 and the app retries on its next sync). Normal use is well under
+1 unit per second. At the write ceilings, the table and both GSIs together cost roughly $1–2 per hour at most, so the
+5–15 minutes before the breaker trips cost well under a dollar.
 
 **Reset after a trip:**
 1. Check the access logs (`/aws/apigateway/laidir-prod-access`) to see what happened.

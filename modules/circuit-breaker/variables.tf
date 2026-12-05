@@ -14,9 +14,20 @@ variable "stage_name" {
 }
 
 variable "request_threshold" {
-  description = "Trip when the API receives more than this many requests in 5 minutes. Normal use is roughly 100 per 5 minutes."
+  description = "Trip when the API receives more than this many requests in 5 minutes. Keep it below 300 x the /v1 rate limit so a single client at full rate trips it. Measured peak: 18 per 5 minutes (2026-12)."
   type        = number
-  default     = 3000
+  default     = 2000
+}
+
+variable "table_name" {
+  description = "DynamoDB table whose consumed write units are watched."
+  type        = string
+}
+
+variable "write_threshold" {
+  description = "Trip when the table consumes more than this many write units in 5 minutes. Measured peak: 14 per 5 minutes (2026-12)."
+  type        = number
+  default     = 5000
 }
 
 variable "alerts_topic_arn" {

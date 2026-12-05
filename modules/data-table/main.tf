@@ -8,6 +8,13 @@ resource "aws_dynamodb_table" "this" {
 
   deletion_protection_enabled = var.deletion_protection
 
+  # Hard ceilings on on-demand throughput: the most a runaway or abusive client can cost per
+  # second, even if the circuit breaker never fires. Each GSI has its own ceiling.
+  on_demand_throughput {
+    max_read_request_units  = var.max_read_request_units
+    max_write_request_units = var.max_write_request_units
+  }
+
   attribute {
     name = "PK"
     type = "S"
@@ -50,6 +57,11 @@ resource "aws_dynamodb_table" "this" {
       key_type       = "RANGE"
     }
     projection_type = "ALL"
+
+    on_demand_throughput {
+      max_read_request_units  = var.max_read_request_units
+      max_write_request_units = var.max_write_request_units
+    }
   }
 
   # Sync feed: everything for a user ordered by updated_at (pattern 7).
@@ -64,6 +76,11 @@ resource "aws_dynamodb_table" "this" {
       key_type       = "RANGE"
     }
     projection_type = "ALL"
+
+    on_demand_throughput {
+      max_read_request_units  = var.max_read_request_units
+      max_write_request_units = var.max_write_request_units
+    }
   }
 
   point_in_time_recovery {
